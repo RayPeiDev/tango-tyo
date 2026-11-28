@@ -762,6 +762,32 @@ function speak(word) {
   } catch (e) { /* speech unavailable, ignore */ }
 }
 
+// ===== 部屋ごとのAI =====
+// AI用Worker（ai-worker.js）をデプロイしたURLに書き換える。
+const AI_API = "https://tangoai.eisas12m08y.workers.dev";
+function aiReady() { return !AI_API.includes("YOUR-"); }
+async function aiPost(path, payload) {
+  const res = await fetch(AI_API + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("AI通信エラー " + res.status);
+  return res.json();
+}
+// この部屋にAIがいるか確認する（いなければ null）
+async function fetchAiRoom(topic) {
+  if (!aiReady()) return null;
+  try {
+    const r = await aiPost("/room", { topic });
+    return r && r.enabled ? { name: r.name, trigger: r.trigger } : null;
+  } catch (e) { return null; }
+}
+async function askAi(topic, messages) {
+  const r = await aiPost("/chat", { topic, messages });
+  return r && typeof r.reply === "string" ? r.reply : "";
+}
+
 const NOTIFY_OFF_KEY = "tango_notify_off";
 function readNotifyOff() { try { return localStorage.getItem(NOTIFY_OFF_KEY) === "1"; } catch (e) { return false; } }
 function writeNotifyOff(off) { try { if (off) localStorage.setItem(NOTIFY_OFF_KEY, "1"); else localStorage.removeItem(NOTIFY_OFF_KEY); } catch (e) {} }
@@ -1042,6 +1068,9 @@ function WordListRoom({ name, room, onLeave }) {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState(null);
   const [sending, setSending] = useState(false);
+  const [aiRoom, setAiRoom] = useState(null); // null | { name, trigger }
+  const [aiThinking, setAiThinking] = useState(false);
+  const messagesDataRef = useRef(null);
   const [notifyOn, setNotifyOn] = useState(
     typeof Notification !== "undefined" && Notification.permission === "granted" && !readNotifyOff()
   );
@@ -1064,6 +1093,12 @@ function WordListRoom({ name, room, onLeave }) {
   const isAtBottomRef = useRef(true);
   const topic = useRef(roomToTopic(room)).current;
   useEffect(() => { if (notifyOn) subscribePush(topic); }, [notifyOn, topic]);
+  messagesDataRef.current = messages;
+  useEffect(() => {
+    let alive = true;
+    fetchAiRoom(topic).then((r) => { if (alive) setAiRoom(r); });
+    return () => { alive = false; };
+  }, [topic]);
 
   // ---- WebRTC voice call state ----
   const [callStatus, setCallStatus] = useState("idle"); // idle | outgoing | incoming | connecting | active
@@ -1710,6 +1745,28 @@ function WordListRoom({ name, room, onLeave }) {
     );
   };
 
+  // この部屋にAIがいれば、送った本人の端末がAIに聞いて、返答を部屋に書き込む
+  const runAi = async (text) => {
+    if (!aiRoom || name === aiRoom.name) return;
+    const mention = text.includes("@" + aiRoom.name) || /@ai\b/i.test(text);
+    if (aiRoom.trigger === "mention" && !mention) return;
+    setAiThinking(true);
+    try {
+      const past = (messagesDataRef.current || [])
+        .filter((m) => m.text && !m.photo).slice(-20)
+        .map((m) => ({ sender: m.sender, text: m.text }));
+      const reply = await askAi(topic, [...past, { sender: name, text }]);
+      if (!reply) return;
+      await ensureAuth();
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: aiRoom.name, text: reply, ts: FB_TS });
+      notifyPush(topic, aiRoom.name, reply);
+    } catch (e) {
+      setError(`${aiRoom.name}が返答できませんでした（${e && e.message ? e.message : "不明なエラー"}）。`);
+    } finally {
+      setAiThinking(false);
+    }
+  };
+
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || sending) return;
@@ -1721,6 +1778,7 @@ function WordListRoom({ name, room, onLeave }) {
       notifyPush(topic, name, text);
       setDraft("");
       setError(null);
+      runAi(text);
     } catch (e) {
       const reason = e && e.message ? e.message : "不明なエラー";
       setError(`送信できませんでした（${reason}）。ネット接続を確認してもう一度お試しください。`);
