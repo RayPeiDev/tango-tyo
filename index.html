@@ -408,6 +408,19 @@
   .nav-btn.active { color: var(--ink); }
   .nav-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+  .quiet-banner {
+    flex: 0 0 auto;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 7px 14px;
+    text-align: center;
+    line-height: 1.5;
+  }
+  .quiet-banner.open { background: #dff5d8; color: #2f6b22; }
+  .quiet-banner.closed { background: #ffe0dc; color: #b5382a; }
+  .quiet-banner-next { margin-left: 8px; font-weight: 600; opacity: 0.85; }
+  .quiet-banner-times { font-size: 11px; font-weight: 600; opacity: 0.9; }
+
   .status-line {
     flex: 0 0 auto;
     font-size: 10.5px;
@@ -643,6 +656,41 @@ const fbDb = firebase.database();
 const FB_TS = firebase.database.ServerValue.TIMESTAMP;
 const MSG_TTL_MS = 7 * 24 * 60 * 60 * 1000; // メッセージ・写真の保存期間（7日）
 const MAX_MESSAGES = 300; // 1つの部屋で読み込む／保存しておく最大件数（新しい順）
+
+// ===== 書き込み時間帯の制限（部屋ごと）=====
+// [開始時, 終了時) を日本時間で指定。24 は 0時（翌日）を表す。
+// ここに載っていない部屋は、いつでも書き込める。
+const QUIET_RULES = {
+  "cc-chat-686f43375cf0e1fd": [[6, 9], [12, 13], [21, 24]],
+};
+const QUIET_TEXT = "黙れ";
+// この日時（日本時間）より前のメッセージは、制限の対象にしない（過去ログを書き換えないため）
+const QUIET_START_MS = Date.UTC(2026, 11, 6, 15, 0, 0); // 2026-12-07 00:00 JST
+const JST_MS = 9 * 60 * 60 * 1000;
+let FB_OFFSET_MS = 0; // 端末の時計のズレ（サーバー時刻との差）
+function serverNow() { return Date.now() + FB_OFFSET_MS; }
+function jstMinutes(ms) {
+  const d = new Date(ms + JST_MS);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+function canWriteAt(rules, ms) {
+  if (!rules) return true;
+  const m = jstMinutes(ms);
+  return rules.some(([a, b]) => m >= a * 60 && m < b * 60);
+}
+function fmtHour(h) { return (h % 24) + ":00"; }
+function quietSummary(rules) {
+  return rules.map(([a, b]) => `${fmtHour(a)}〜${b === 24 ? "24:00" : fmtHour(b)}`).join(" / ");
+}
+// 次に書き込めるようになる時刻（書き込める間は、いまの枠が終わる時刻）を文字にする
+function quietNextLabel(rules, ms) {
+  const m = jstMinutes(ms);
+  const inside = rules.find(([a, b]) => m >= a * 60 && m < b * 60);
+  if (inside) return `${inside[1] === 24 ? "24:00" : fmtHour(inside[1])} まで`;
+  const starts = rules.map(([a]) => a * 60).sort((x, y) => x - y);
+  const next = starts.find((t) => t > m);
+  return `${next !== undefined ? fmtHour(next / 60) : fmtHour(starts[0] / 60) + "（明日）"} から`;
+}
 
 // 匿名ログイン（読み書きにはログインが必要。ルール側で auth != null を確認する）
 let authPromise = null;
@@ -1092,6 +1140,14 @@ function WordListRoom({ name, room, onLeave }) {
   const seenIdsRef = useRef(new Set());
   const isAtBottomRef = useRef(true);
   const topic = useRef(roomToTopic(room)).current;
+  const quietRules = QUIET_RULES[topic] || null;
+  const [nowMs, setNowMs] = useState(serverNow());
+  useEffect(() => {
+    if (!quietRules) return;
+    const t = setInterval(() => setNowMs(serverNow()), 15000);
+    return () => clearInterval(t);
+  }, [quietRules]);
+  const canWriteNow = canWriteAt(quietRules, nowMs);
   useEffect(() => { if (notifyOn) subscribePush(topic); }, [notifyOn, topic]);
   messagesDataRef.current = messages;
   useEffect(() => {
@@ -1567,7 +1623,7 @@ function WordListRoom({ name, room, onLeave }) {
       if (s.val()) { hasBeenLiveRef.current = true; setConnState("live"); setError(null); }
       else setConnState(hasBeenLiveRef.current ? "reconnecting" : "connecting");
     };
-    const onOff = (s) => { serverOffset = s.val() || 0; };
+    const onOff = (s) => { serverOffset = s.val() || 0; FB_OFFSET_MS = serverOffset; };
     connRef.on("value", onConn);
     offRef.on("value", onOff);
 
@@ -1768,8 +1824,11 @@ function WordListRoom({ name, room, onLeave }) {
   };
 
   const handleSend = async () => {
-    const text = draft.trim();
-    if (!text || sending) return;
+    const typed = draft.trim();
+    if (!typed || sending) return;
+    // 書き込めない時間帯は、何を書いても「黙れ」になる
+    const muted = !canWriteAt(quietRules, serverNow());
+    const text = muted ? QUIET_TEXT : typed;
     setSending(true);
     try {
       if (connState !== "live") throw new Error("接続が切れています");
@@ -1778,7 +1837,7 @@ function WordListRoom({ name, room, onLeave }) {
       notifyPush(topic, name, text);
       setDraft("");
       setError(null);
-      runAi(text);
+      if (!muted) runAi(text);
     } catch (e) {
       const reason = e && e.message ? e.message : "不明なエラー";
       setError(`送信できませんでした（${reason}）。ネット接続を確認してもう一度お試しください。`);
@@ -1816,6 +1875,15 @@ function WordListRoom({ name, room, onLeave }) {
     setSending(true);
     try {
       if (connState !== "live") throw new Error("接続が切れています");
+      if (!canWriteAt(quietRules, serverNow())) {
+        // 書き込めない時間帯は、写真も「黙れ」に変わる
+        await ensureAuth();
+        await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text: QUIET_TEXT, ts: FB_TS });
+        notifyPush(topic, name, QUIET_TEXT);
+        closePhotoModal();
+        setError(null);
+        return;
+      }
       const photo = await blobToDataUrl(photoDraft.blob);
       if (photo.length > 380000) throw new Error("写真が大きすぎます");
       await ensureAuth();
@@ -1863,13 +1931,22 @@ function WordListRoom({ name, room, onLeave }) {
     <React.Fragment>
       <div className="top-bar">
         <button className="back-btn" onClick={onLeave}>‹</button>
-        <input className="search-input" type="text" placeholder="英単語を検索…" value={draft}
+        <input className="search-input" type="text" placeholder={canWriteNow ? "英単語を検索…" : "いまは書き込めません（送ると「黙れ」になります）"} value={draft}
           disabled={sending}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") handleSend(); }}
           maxLength={500} />
       </div>
 
+      {quietRules && (
+        <div className={`quiet-banner ${canWriteNow ? "open" : "closed"}`}>
+          <div className="quiet-banner-main">
+            {canWriteNow ? "✅ いま書き込めます" : "🤫 いまは書き込めません（送ると「黙れ」になります）"}
+            <span className="quiet-banner-next">{quietNextLabel(quietRules, nowMs)}</span>
+          </div>
+          <div className="quiet-banner-times">🕒 書き込める時間（日本時間）: {quietSummary(quietRules)}</div>
+        </div>
+      )}
       {notifyMsg && <div className="notice-banner">{notifyMsg}</div>}
       {error && <div className="error-banner">{error}</div>}
       {callError && <div className="error-banner">{callError}</div>}
@@ -1958,16 +2035,19 @@ function WordListRoom({ name, room, onLeave }) {
         {messages !== null && filtered.map((m, i) => {
           const mine = m.sender === name;
           const word = wordFor(m.id);
+          const muted = quietRules && m.ts >= QUIET_START_MS && !canWriteAt(quietRules, m.ts);
           return (
             <div key={m.id} className="word-row">
               <div className="word-row-num">{i + 1}</div>
               <button className="speaker-btn" onClick={() => speak(word)}>🔊</button>
               <div className="word-row-main">
                 <div className="word-row-english">{word}</div>
-                {showMeaning
-                  ? <div className="word-row-meaning">{meaningFor(m.id)}</div>
-                  : <div className="word-row-meaning">{m.text}</div>}
-                {!showMeaning && m.photo && (
+                {muted
+                  ? <div className="word-row-meaning">{QUIET_TEXT}</div>
+                  : showMeaning
+                    ? <div className="word-row-meaning">{meaningFor(m.id)}</div>
+                    : <div className="word-row-meaning">{m.text}</div>}
+                {!muted && !showMeaning && m.photo && (
                   m.photo.expires && m.photo.expires < Date.now()
                     ? <div className="word-row-photo-expired">📷 写真の保存期限が切れました</div>
                     : <img className="word-row-photo" src={m.photo.url} alt="" loading="lazy"
@@ -2021,6 +2101,12 @@ function WordListRoom({ name, room, onLeave }) {
               <span>教材コード</span>
               <span className="sheet-value">{room}</span>
             </div>
+            {quietRules && (
+              <div className="sheet-row">
+                <span>書き込める時間<br/><small>（日本時間）</small></span>
+                <span className="sheet-value">{quietSummary(quietRules)}</span>
+              </div>
+            )}
             <div className="sheet-row">
               <span>通知</span>
               <button className={`toggle-switch ${notifyOn ? "on" : ""}`} onClick={requestNotify} />
