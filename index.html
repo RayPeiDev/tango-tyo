@@ -408,18 +408,9 @@
   .nav-btn.active { color: var(--ink); }
   .nav-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
-  .quiet-banner {
-    flex: 0 0 auto;
-    font-size: 12px;
-    font-weight: 700;
-    padding: 7px 14px;
-    text-align: center;
-    line-height: 1.5;
-  }
-  .quiet-banner.open { background: #dff5d8; color: #2f6b22; }
-  .quiet-banner.closed { background: #ffe0dc; color: #b5382a; }
-  .quiet-banner-next { margin-left: 8px; font-weight: 600; opacity: 0.85; }
-  .quiet-banner-times { font-size: 11px; font-weight: 600; opacity: 0.9; }
+  .quiet-banner { flex: 0 0 auto; height: 4px; }
+  .quiet-banner.open { background: #6cc24a; }
+  .quiet-banner.closed { background: #e5584a; }
 
   .status-line {
     flex: 0 0 auto;
@@ -1938,15 +1929,7 @@ function WordListRoom({ name, room, onLeave }) {
           maxLength={500} />
       </div>
 
-      {quietRules && (
-        <div className={`quiet-banner ${canWriteNow ? "open" : "closed"}`}>
-          <div className="quiet-banner-main">
-            {canWriteNow ? "✅ いま書き込めます" : "🤫 いまは書き込めません（送ると「黙れ」になります）"}
-            <span className="quiet-banner-next">{quietNextLabel(quietRules, nowMs)}</span>
-          </div>
-          <div className="quiet-banner-times">🕒 書き込める時間（日本時間）: {quietSummary(quietRules)}</div>
-        </div>
-      )}
+      {quietRules && <div className={`quiet-banner ${canWriteNow ? "open" : "closed"}`} />}
       {notifyMsg && <div className="notice-banner">{notifyMsg}</div>}
       {error && <div className="error-banner">{error}</div>}
       {callError && <div className="error-banner">{callError}</div>}
@@ -2042,11 +2025,9 @@ function WordListRoom({ name, room, onLeave }) {
               <button className="speaker-btn" onClick={() => speak(word)}>🔊</button>
               <div className="word-row-main">
                 <div className="word-row-english">{word}</div>
-                {muted
-                  ? <div className="word-row-meaning">{QUIET_TEXT}</div>
-                  : showMeaning
-                    ? <div className="word-row-meaning">{meaningFor(m.id)}</div>
-                    : <div className="word-row-meaning">{m.text}</div>}
+                {showMeaning
+                  ? <div className="word-row-meaning">{meaningFor(m.id)}</div>
+                  : <div className="word-row-meaning">{muted ? QUIET_TEXT : m.text}</div>}
                 {!muted && !showMeaning && m.photo && (
                   m.photo.expires && m.photo.expires < Date.now()
                     ? <div className="word-row-photo-expired">📷 写真の保存期限が切れました</div>
