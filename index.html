@@ -685,6 +685,9 @@ function quietNextLabel(rules, ms) {
 
 // ===== 残機と緊急連絡 =====
 const MAX_LIVES = 3;
+// データベースの項目を増やさずに済むよう、目印は本文の先頭（見えない文字）に入れる
+const PASS_MARK = "\u2063P";
+const SOS_MARK = "\u2063S";
 const memStore = {}; // localStorageが使えない端末用の控え
 function readStore(k) {
   try { const v = localStorage.getItem(k); if (v !== null) return JSON.parse(v); } catch (e) {}
@@ -1216,11 +1219,11 @@ function WordListRoom({ name, room, onLeave }) {
     const msg = {
       id: snap.key,
       sender: v.sender || "不明",
-      text: isPhoto ? "📷 写真" : String(v.text || ""),
+      text: isPhoto ? "📷 写真" : String(v.text || "").replace(/^\u2063[PS]/, ""),
       ts: typeof v.ts === "number" ? v.ts : Date.now(),
       photo: isPhoto ? { url: v.photo, expires: null } : null,
-      pass: v.pass === true, // 残機・緊急解除で送ったもの
-      sos: v.sos === true,   // 緊急連絡
+      pass: isPhoto ? v.photo.includes(";pass=1;") : /^\u2063[PS]/.test(String(v.text || "")),
+      sos: !isPhoto && String(v.text || "").startsWith(SOS_MARK),
     };
 
     if (msg.ts < Date.now() - MSG_TTL_MS) return; // 7日を過ぎたものは表示しない
@@ -1866,7 +1869,7 @@ function WordListRoom({ name, room, onLeave }) {
     try {
       if (connState !== "live") throw new Error("接続が切れています");
       await ensureAuth();
-      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text, ts: FB_TS, ...(pass && { pass: true }) });
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text: pass ? PASS_MARK + text.slice(0, 498) : text, ts: FB_TS });
       if (useOne) { useLife(topic, quietRules, now); setNowMs(serverNow()); }
       notifyPush(topic, name, text);
       setDraft("");
@@ -1925,7 +1928,7 @@ function WordListRoom({ name, room, onLeave }) {
       const photo = await blobToDataUrl(photoDraft.blob);
       if (photo.length > 380000) throw new Error("写真が大きすぎます");
       await ensureAuth();
-      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, photo, ts: FB_TS, ...(!open && { pass: true }) });
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, photo: open ? photo : photo.replace(";base64,", ";pass=1;base64,"), ts: FB_TS });
       if (useOne) { useLife(topic, quietRules, now); setNowMs(serverNow()); }
       notifyPush(topic, name, "📷 写真を送りました");
       closePhotoModal();
@@ -1946,7 +1949,7 @@ function WordListRoom({ name, room, onLeave }) {
       if (connState !== "live") throw new Error("接続が切れています");
       await ensureAuth();
       const text = "🚨 緊急連絡：今日の制限を解除しました";
-      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text, ts: FB_TS, pass: true, sos: true });
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text: SOS_MARK + text, ts: FB_TS });
       writeStore(sosKey, true);
       setNowMs(serverNow());
       notifyPush(topic, name, text);
