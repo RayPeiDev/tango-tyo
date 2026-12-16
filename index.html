@@ -683,6 +683,34 @@ function quietNextLabel(rules, ms) {
   return `${next !== undefined ? fmtHour(next / 60) : fmtHour(starts[0] / 60) + "（明日）"} から`;
 }
 
+// ===== 残機と緊急連絡 =====
+const MAX_LIVES = 3;
+const memStore = {}; // localStorageが使えない端末用の控え
+function readStore(k) {
+  try { const v = localStorage.getItem(k); if (v !== null) return JSON.parse(v); } catch (e) {}
+  return memStore[k] || null;
+}
+function writeStore(k, v) {
+  memStore[k] = v;
+  try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
+}
+function jstDay(ms) { return new Date(ms + JST_MS).toISOString().slice(0, 10); }
+// いまの禁止時間帯を表す名前（日付＋直前の書き込み可能枠が終わった時刻）
+function quietSlot(rules, ms) {
+  const m = jstMinutes(ms);
+  const start = Math.max(0, ...rules.map(([, b]) => b).filter((b) => b * 60 <= m));
+  return `${jstDay(ms)}-${start}`;
+}
+function livesLeft(topic, rules, ms) {
+  if (!rules) return 0;
+  const v = readStore("tango_life_" + topic);
+  return v && v.slot === quietSlot(rules, ms) ? Math.max(0, MAX_LIVES - v.used) : MAX_LIVES;
+}
+function useLife(topic, rules, ms) {
+  const used = MAX_LIVES - livesLeft(topic, rules, ms) + 1;
+  writeStore("tango_life_" + topic, { slot: quietSlot(rules, ms), used });
+}
+
 // 匿名ログイン（読み書きにはログインが必要。ルール側で auth != null を確認する）
 let authPromise = null;
 function ensureAuth() {
@@ -1138,7 +1166,14 @@ function WordListRoom({ name, room, onLeave }) {
     const t = setInterval(() => setNowMs(serverNow()), 15000);
     return () => clearInterval(t);
   }, [quietRules]);
-  const canWriteNow = canWriteAt(quietRules, nowMs);
+  const isUnlocked = (ms) =>
+    (messagesDataRef.current || []).some((m) => m.sos && jstDay(m.ts) === jstDay(ms));
+  messagesDataRef.current = messages;
+  const unlocked = !!quietRules && isUnlocked(nowMs);
+  const canWriteNow = unlocked || canWriteAt(quietRules, nowMs);
+  const lives = canWriteNow ? 0 : livesLeft(topic, quietRules, nowMs);
+  const sosKey = "tango_sos_used_" + topic;
+  const sosUsed = !!readStore(sosKey);
   useEffect(() => { if (notifyOn) subscribePush(topic); }, [notifyOn, topic]);
   messagesDataRef.current = messages;
   useEffect(() => {
@@ -1184,6 +1219,8 @@ function WordListRoom({ name, room, onLeave }) {
       text: isPhoto ? "📷 写真" : String(v.text || ""),
       ts: typeof v.ts === "number" ? v.ts : Date.now(),
       photo: isPhoto ? { url: v.photo, expires: null } : null,
+      pass: v.pass === true, // 残機・緊急解除で送ったもの
+      sos: v.sos === true,   // 緊急連絡
     };
 
     if (msg.ts < Date.now() - MSG_TTL_MS) return; // 7日を過ぎたものは表示しない
@@ -1817,14 +1854,20 @@ function WordListRoom({ name, room, onLeave }) {
   const handleSend = async () => {
     const typed = draft.trim();
     if (!typed || sending) return;
-    // 書き込めない時間帯は、何を書いても「黙れ」になる
-    const muted = !canWriteAt(quietRules, serverNow());
+    // 禁止時間帯は残機を使って送る。残機ゼロなら「黙れ」になる
+    const now = serverNow();
+    const open = canWriteAt(quietRules, now);
+    const free = open || isUnlocked(now);
+    const useOne = !free && livesLeft(topic, quietRules, now) > 0;
+    const muted = !free && !useOne;
+    const pass = !open && !muted;
     const text = muted ? QUIET_TEXT : typed;
     setSending(true);
     try {
       if (connState !== "live") throw new Error("接続が切れています");
       await ensureAuth();
-      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text, ts: FB_TS });
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text, ts: FB_TS, ...(pass && { pass: true }) });
+      if (useOne) { useLife(topic, quietRules, now); setNowMs(serverNow()); }
       notifyPush(topic, name, text);
       setDraft("");
       setError(null);
@@ -1866,8 +1909,12 @@ function WordListRoom({ name, room, onLeave }) {
     setSending(true);
     try {
       if (connState !== "live") throw new Error("接続が切れています");
-      if (!canWriteAt(quietRules, serverNow())) {
-        // 書き込めない時間帯は、写真も「黙れ」に変わる
+      const now = serverNow();
+      const open = canWriteAt(quietRules, now);
+      const free = open || isUnlocked(now);
+      const useOne = !free && livesLeft(topic, quietRules, now) > 0;
+      if (!free && !useOne) {
+        // 残機ゼロなら、写真も「黙れ」に変わる
         await ensureAuth();
         await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text: QUIET_TEXT, ts: FB_TS });
         notifyPush(topic, name, QUIET_TEXT);
@@ -1878,7 +1925,8 @@ function WordListRoom({ name, room, onLeave }) {
       const photo = await blobToDataUrl(photoDraft.blob);
       if (photo.length > 380000) throw new Error("写真が大きすぎます");
       await ensureAuth();
-      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, photo, ts: FB_TS });
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, photo, ts: FB_TS, ...(!open && { pass: true }) });
+      if (useOne) { useLife(topic, quietRules, now); setNowMs(serverNow()); }
       notifyPush(topic, name, "📷 写真を送りました");
       closePhotoModal();
       setError(null);
@@ -1888,6 +1936,26 @@ function WordListRoom({ name, room, onLeave }) {
       closePhotoModal();
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSos = async () => {
+    if (sending || readStore(sosKey) || isUnlocked(serverNow())) return;
+    setSending(true);
+    try {
+      if (connState !== "live") throw new Error("接続が切れています");
+      await ensureAuth();
+      const text = "🚨 緊急連絡：今日の制限を解除しました";
+      await fbDb.ref(`rooms/${topic}/messages`).push({ sender: name, text, ts: FB_TS, pass: true, sos: true });
+      writeStore(sosKey, true);
+      setNowMs(serverNow());
+      notifyPush(topic, name, text);
+      setError(null);
+    } catch (e) {
+      setError(`緊急連絡できませんでした（${e && e.message ? e.message : "不明なエラー"}）。`);
+    } finally {
+      setSending(false);
+      setModal(null);
     }
   };
 
@@ -1922,7 +1990,7 @@ function WordListRoom({ name, room, onLeave }) {
     <React.Fragment>
       <div className="top-bar">
         <button className="back-btn" onClick={onLeave}>‹</button>
-        <input className="search-input" type="text" placeholder={canWriteNow ? "英単語を検索…" : "いまは書き込めません（送ると「黙れ」になります）"} value={draft}
+        <input className="search-input" type="text" placeholder={canWriteNow ? "英単語を検索…" : lives > 0 ? `残機：${lives}` : "いまは書き込めません（送ると「黙れ」になります）"} value={draft}
           disabled={sending}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") handleSend(); }}
@@ -2018,7 +2086,7 @@ function WordListRoom({ name, room, onLeave }) {
         {messages !== null && filtered.map((m, i) => {
           const mine = m.sender === name;
           const word = wordFor(m.id);
-          const muted = quietRules && m.ts >= QUIET_START_MS && !canWriteAt(quietRules, m.ts);
+          const muted = quietRules && m.ts >= QUIET_START_MS && !m.pass && !canWriteAt(quietRules, m.ts);
           return (
             <div key={m.id} className="word-row">
               <div className="word-row-num">{i + 1}</div>
@@ -2092,8 +2160,28 @@ function WordListRoom({ name, room, onLeave }) {
               <span>通知</span>
               <button className={`toggle-switch ${notifyOn ? "on" : ""}`} onClick={requestNotify} />
             </div>
+            {quietRules && (
+              <button className="sheet-leave" disabled={sosUsed || unlocked}
+                style={sosUsed || unlocked ? { opacity: 0.5, cursor: "not-allowed" } : null}
+                onClick={() => setModal("sos")}>
+                {unlocked ? "🚨 今日は制限解除中" : sosUsed ? "🚨 緊急連絡は使用済み" : "🚨 緊急連絡"}
+              </button>
+            )}
             <button className="btn-3d sheet-close" onClick={() => setModal(null)}>閉じる</button>
             <button className="sheet-leave" onClick={onLeave}>この単語帳から退出する</button>
+          </div>
+        </div>
+      )}
+
+      {modal === "sos" && (
+        <div className="sheet-backdrop" onClick={() => setModal(null)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <h2>本当に緊急連絡を使いますか？</h2>
+            <p>この部屋の制限が今日の24:00まで解除され、相手にも知らされます。使えるのは1回だけで、取り消せません。</p>
+            <button className="btn-3d sheet-close" disabled={sending} onClick={handleSos}>
+              {sending ? "送信中…" : "はい、使います"}
+            </button>
+            <button className="sheet-leave" disabled={sending} onClick={() => setModal(null)}>キャンセル</button>
           </div>
         </div>
       )}
