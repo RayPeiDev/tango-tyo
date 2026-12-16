@@ -2179,8 +2179,8 @@ function WordListRoom({ name, room, onLeave }) {
       {modal === "sos" && (
         <div className="sheet-backdrop" onClick={() => setModal(null)}>
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <h2>本当に緊急連絡を使いますか？</h2>
-            <p>この部屋の制限が今日の24:00まで解除され、相手にも知らされます。使えるのは1回だけで、取り消せません。</p>
+            <h2>緊急連絡を使いますか？</h2>
+            <p>部屋の全員の制限が今日の24:00まで解除され、通知されます。<br/>あなたは二度と使えません。取り消し不可。</p>
             <button className="btn-3d sheet-close" disabled={sending} onClick={handleSos}>
               {sending ? "送信中…" : "はい、使います"}
             </button>
